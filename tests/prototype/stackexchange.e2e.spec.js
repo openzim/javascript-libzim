@@ -65,13 +65,14 @@ function runTests (driver) {
                 assert.equal(1, filesLength);
             });
 
-            it('Check that the ZIM contains 1139 articles', async function () {
+            it('Check that the ZIM contains 1139 or 1236 articles', async function () {
                 // Click the getArticleCount button
                 const btnArticleCount = await driver.findElement(By.id('btnArticleCount'));
                 await btnArticleCount.click();
                 await driver.wait(until.elementLocated(By.id('articleCount')));
                 const articleCount = await driver.findElement(By.id('articleCount')).getText();
-                assert.equal(articleCount, '1139');
+                // DEV: Since 19-Dec-26, libzim changed the way it counts articles, dropping redirects [openzim/javascript-libzim#122]
+                assert.ok(articleCount === '1139' || articleCount === '1236');
             });
 
             it('Load the Image "fatarrows" and check', async function () {
