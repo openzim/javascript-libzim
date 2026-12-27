@@ -1,6 +1,7 @@
 {
   "type": "module",
   "scripts": {
+    "pretest": "mocha ./tests/worker-lifetime.spec.js",
     "test": "npx start-server-and-test 'http-server --silent' 8080 'npx mocha ./tests/prototype/chromium.e2e.runner.js'"
   },
   "devDependencies": {
