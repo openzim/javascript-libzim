@@ -82,7 +82,9 @@ build/lib/libzstd.a :
 	# Origin: https://github.com/facebook/zstd/releases/download/v$(ZSTD_VERSION)/$(ZSTD_SRC).tar.gz
 	[ -f $(ZSTD_SRC).tar.gz ] || wget -N https://dev.kiwix.org/kiwix-build/$(ZSTD_SRC).tar.gz
 	tar xf $(ZSTD_SRC).tar.gz
-	cd $(ZSTD_SRC)/build/meson ; meson setup --cross-file=../../../emscripten-crosscompile.ini -Dbin_programs=false -Dbin_contrib=false -Dzlib=disabled -Dlzma=disabled -Dlz4=disabled --prefix=`pwd`/../../../build --libdir=lib builddir
+	# We only decompress, which is single-threaded. With threads enabled (the default), libzstd.pc
+	# passes `-pthread` on to libzim, which makes it use Atomics and can crash search (#125, #43).
+	cd $(ZSTD_SRC)/build/meson ; meson setup --cross-file=../../../emscripten-crosscompile.ini -Dmulti_thread=disabled -Dbin_programs=false -Dbin_contrib=false -Dzlib=disabled -Dlzma=disabled -Dlz4=disabled --prefix=`pwd`/../../../build --libdir=lib builddir
 	cd $(ZSTD_SRC)/build/meson/builddir ; ninja
 	cd $(ZSTD_SRC)/build/meson/builddir ; ninja install
 	
