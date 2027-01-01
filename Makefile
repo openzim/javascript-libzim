@@ -64,11 +64,7 @@ build/lib/liblzma.so :
 	# --no-po4a: xz >= 5.2.6 generates translated man pages in autogen.sh and
 	# exits non-zero if po4a is not installed. We don't need the man pages.
 	cd $(XZ_SRC)/ ; ./autogen.sh --no-po4a
-	# DIAGNOSTIC: does the default configuration put -pthread in the .pc file?
-	cd $(XZ_SRC)/ ; emconfigure ./configure --prefix=`pwd`/../build > /dev/null
-	@echo "PTHREAD-PROBE xz default:"; grep -Hn pthread $(XZ_SRC)/src/liblzma/liblzma.pc || echo "PTHREAD-PROBE   none"
-	# We only decompress, in a single thread, so build without threads
-	cd $(XZ_SRC)/ ; emconfigure ./configure --enable-threads=no --prefix=`pwd`/../build
+	cd $(XZ_SRC)/ ; emconfigure ./configure --prefix=`pwd`/../build
 	cd $(XZ_SRC)/ ; emmake make
 	cd $(XZ_SRC)/ ; emmake make install
 	
@@ -86,10 +82,8 @@ build/lib/libzstd.a :
 	# Origin: https://github.com/facebook/zstd/releases/download/v$(ZSTD_VERSION)/$(ZSTD_SRC).tar.gz
 	[ -f $(ZSTD_SRC).tar.gz ] || wget -N https://dev.kiwix.org/kiwix-build/$(ZSTD_SRC).tar.gz
 	tar xf $(ZSTD_SRC).tar.gz
-	# DIAGNOSTIC: does the default configuration put -pthread in the .pc file?
-	cd $(ZSTD_SRC)/build/meson ; meson setup --cross-file=../../../emscripten-crosscompile.ini -Dbin_programs=false -Dbin_contrib=false -Dzlib=disabled -Dlzma=disabled -Dlz4=disabled --prefix=`pwd`/../../../build --libdir=lib probedir
-	@echo "PTHREAD-PROBE zstd default:"; grep -Hn pthread $(ZSTD_SRC)/build/meson/probedir/meson-private/libzstd.pc || echo "PTHREAD-PROBE   none"
-	# We only decompress, in a single thread, so build without threads
+	# We only decompress, which is single-threaded. With threads enabled (the default), libzstd.pc
+	# passes `-pthread` on to libzim, which makes it use Atomics and can crash search (#125, #43).
 	cd $(ZSTD_SRC)/build/meson ; meson setup --cross-file=../../../emscripten-crosscompile.ini -Dmulti_thread=disabled -Dbin_programs=false -Dbin_contrib=false -Dzlib=disabled -Dlzma=disabled -Dlz4=disabled --prefix=`pwd`/../../../build --libdir=lib builddir
 	cd $(ZSTD_SRC)/build/meson/builddir ; ninja
 	cd $(ZSTD_SRC)/build/meson/builddir ; ninja install
@@ -170,22 +164,11 @@ build/lib/libzim.a : build/lib/liblzma.so build/lib/libz.a build/lib/libzstd.a b
 	@echo "  OK: <set> include, stemmer whitelist (search.cpp + suggestion.cpp), no bare throws (myhtmlparse.cc)"
 	@echo "✅ Essential patches applied successfully"
 
-	# TEST ONLY: backport of openzim/libzim#1168, which crashes if libzim is compiled with -pthread
-	patch -d $(LIBZIM_SRC) -p1 < test-patches/libzim-1168-on-9.8.1.patch
-	@grep -q 'thread_local const auto removeAccentsTrans' $(LIBZIM_SRC)/src/tools.cpp || { echo "FAIL: libzim#1168 not applied"; exit 1; }
-
 	# Build libzim. Examples are not needed for WASM, hence -Dexamples=false.
 	# (Tests are skipped automatically: libzim gates them on `not meson.is_cross_build()`.)
 	cd $(LIBZIM_SRC)/ ; PKG_CONFIG_PATH=/src/build/lib/pkgconfig meson --prefix=`pwd`/../build --cross-file=../emscripten-crosscompile.ini . build -DUSE_MMAP=false -Dexamples=false
-	# DIAGNOSTIC: is -pthread still being picked up, and from where? Strip it in any case.
-	@echo "PTHREAD-PROBE installed .pc files:"; grep -Hn pthread build/lib/pkgconfig/*.pc || echo "PTHREAD-PROBE   none"
-	@echo "PTHREAD-PROBE libzim commands with -pthread before stripping: $$(ninja -C $(LIBZIM_SRC)/build -t commands | grep -c -- -pthread)"
-	sed -i 's/ -pthread\b//g' $(LIBZIM_SRC)/build/build.ninja
-	@echo "PTHREAD-PROBE libzim commands with -pthread after stripping: $$(ninja -C $(LIBZIM_SRC)/build -t commands | grep -c -- -pthread)"
 	cd $(LIBZIM_SRC)/ ; ninja -C build
 	cd $(LIBZIM_SRC)/ ; ninja -C build install
-	# DIAGNOSTIC: which libraries contain objects compiled with the atomics feature?
-	@for a in build/lib/*.a; do echo "PTHREAD-PROBE $$a: $$(grep -a -o '+.atomics' $$a | wc -l) objects with atomics"; done
 
 # Development WASM version for testing with WORKERFS and NODEFS, completely unoptimized
 libzim-wasm.dev.js: libzim_bindings.cpp prejs_file_api.js postjs_file_api.js
