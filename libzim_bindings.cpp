@@ -24,6 +24,11 @@ void loadArchive(std::string filename) {
     std::cout << "archive loaded" << std::endl;
 }
 
+// The worker must close native file streams before unmounting /work.
+static void closeWorkerArchive() {
+    g_archive.reset();
+}
+
 // Get article count of a ZIM file
 unsigned int getArticleCount() {
     return g_archive->getArticleCount();
@@ -326,6 +331,7 @@ std::vector<EntryWrapper> suggest(std::string text, int numResults) {
 // Binding code
 EMSCRIPTEN_BINDINGS(libzim_module) {
     emscripten::function("loadArchive", &loadArchive);
+    emscripten::function("_closeWorkerArchive", &closeWorkerArchive);
     emscripten::function("getEntryByPath", &getEntryByPath);
     emscripten::function("getArticleCount", &getArticleCount);
     emscripten::function("search", &search);

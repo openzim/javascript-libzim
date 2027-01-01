@@ -52,15 +52,28 @@ function serializeEntry(entry, follow) {
     }
 }
 
+// Emscripten defines FS and its backends inside the first init handler.
+// Keep that runtime for subsequent archives instead of starting another one.
+var openWorkerArchive;
+var archiveReady = false;
+var pendingInits = [];
+
 self.addEventListener('message', function(e) {
     var action = e.data.action;
     var path = e.data.path;
     var outgoingMessagePort = e.ports[0];
     console.debug('WebWorker called with action=' + action);
     
+    // A failed switch leaves the runtime available for another init, but no archive.
+    if (openWorkerArchive && !archiveReady && action !== 'init') {
+        throw new Error('No archive loaded');
+    }
+
     // Retrieve content from ZIM archive by path
     if (action === 'getEntryByPath') {
-        outgoingMessagePort.postMessage(serializeEntry(Module[action](path), e.data.follow));
+        var reply = serializeEntry(Module[action](path), e.data.follow);
+        // Transfer the owned copy, never the view into the WASM heap.
+        outgoingMessagePort.postMessage(reply, [reply.content.buffer]);
     }
     // Full-text search across ZIM archive content (basic version - paths only)
     else if (action === 'search') {
@@ -131,36 +144,51 @@ self.addEventListener('message', function(e) {
     } 
     // Initialize the ZIM archive with file system mounting
     else if (action === 'init') {
-        var files = e.data.files;
-        var assemblerType = e.data.assemblerType || 'runtime';
-        // When using split ZIM files, we need to remove the last two letters of the suffix (like .zimaa -> .zim)
-        var baseZimFileName = files[0].name.replace(/\.zim..$/, '.zim');
+        if (openWorkerArchive) {
+            openWorkerArchive(e.data.files, outgoingMessagePort);
+            return;
+        }
+        // WASM initialization is asynchronous. Only the first request starts it.
+        pendingInits.push({ files: e.data.files, port: outgoingMessagePort });
+        if (pendingInits.length > 1) return;
+
         Module = {};
         Module['onRuntimeInitialized'] = function() {
-            Module.loadArchive('/work/' + baseZimFileName);
-            console.debug(assemblerType + ' initialized');
-            outgoingMessagePort.postMessage('runtime initialized');
-        };
-        Module['arguments'] = [];
-        for (let i = 0; i < files.length; i++) {
-              Module['arguments'].push('/work/' + files[i].name);
-        }
-        // Mount file system for ZIM file access (Electron vs browser environments)
-        Module['preRun'] = function() {
             FS.mkdir('/work');
-            if (files[0].readMode === 'electron') {
-                var path = files[0].path.replace(/[^\\/]+$/, '');
-                FS.mount(NODEFS, {
-                    root: path
-                }, '/work');    
-            } else {
-                FS.mount(WORKERFS, {
-                    files: files
-                }, '/work');
-            }
+            openWorkerArchive = function(files, port) {
+                if (archiveReady) {
+                    Module._closeWorkerArchive();
+                    archiveReady = false;
+                    FS.unmount('/work');
+                }
+                var first = files[0];
+                if (first.readMode === 'electron') {
+                    FS.mount(NODEFS, { root: first.path.replace(/[^\\/]+$/, '') }, '/work');
+                } else {
+                    FS.mount(WORKERFS, { files: files }, '/work');
+                }
+                try {
+                    // libzim opens split archives by their base name (.zimaa -> .zim).
+                    Module.loadArchive('/work/' + first.name.replace(/\.zim..$/, '.zim'));
+                    archiveReady = true;
+                } catch (error) {
+                    FS.unmount('/work');
+                    throw error;
+                }
+                port.postMessage('runtime initialized');
+            };
+            // One bad archive must not discard later requests waiting for startup.
+            var firstError;
+            pendingInits.forEach(function(request) {
+                try {
+                    openWorkerArchive(request.files, request.port);
+                } catch (error) {
+                    firstError = firstError || error;
+                }
+            });
+            pendingInits = null;
+            if (firstError) throw firstError;
         };
-        console.debug('baseZimFileName = ' + baseZimFileName);
-        console.debug("Module['arguments'] = " + Module['arguments']);
 
         // File continues in postjs_file_api.js - handles invalid actions and closes the event listener
         // Between prejs and postjs: Emscripten injects the compiled WebAssembly/asm.js Module code and bindings

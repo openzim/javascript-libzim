@@ -7,17 +7,20 @@ const worker = ['prejs_file_api.js', 'postjs_file_api.js']
     .map(file => readFileSync(new URL('../' + file, import.meta.url), 'utf8'))
     .join('\n');
 
-function request(action, handle, follow = false) {
+function request(action, handle, follow = false, onReply) {
     let dispatch, reply;
     runInNewContext(worker, {
         self: { addEventListener(type, handler) { dispatch = handler; } },
         Module: { [action]: () => handle },
         Uint8Array
     });
-    dispatch({
-        data: { action, follow },
-        ports: [{ postMessage(message) { reply = message; } }]
-    });
+    const port = {
+        postMessage(message, transfer) {
+            if (onReply) onReply(message, transfer);
+            reply = message;
+        }
+    };
+    dispatch({ data: { action, follow }, ports: [port] });
     return reply;
 }
 
@@ -85,7 +88,11 @@ describe('Worker Embind handles', function() {
             getItem: () => item,
             delete: () => released.push('entry')
         };
-        const reply = request('getEntryByPath', entry, true);
+        const reply = request('getEntryByPath', entry, true, (message, transfer) => {
+            assert.equal(transfer.length, 1);
+            assert.equal(transfer[0], message.content.buffer);
+            assert.notEqual(transfer[0], bytes.buffer);
+        });
         assert.deepEqual(Array.from(reply.content), [0, 128, 255]);
         assert.equal(reply.isRedirect, true);
         assert.deepEqual(released, ['blob', 'item', 'entry']);
@@ -117,5 +124,101 @@ describe('Worker Embind handles', function() {
         };
         assert.equal(request('getEntryByPath', entry).redirectPath, 'target');
         assert.deepEqual(released, ['target', 'entry']);
+    });
+});
+
+describe('Worker archive switching', function() {
+    function createWorker() {
+        let dispatch, current;
+        const calls = [];
+        const context = {
+            self: { addEventListener(type, handler) { dispatch = handler; } },
+            NODEFS: 'node',
+            WORKERFS: 'worker',
+            FS: {
+                mkdir(path) { calls.push(['mkdir', path]); },
+                mount(fs, opts, path) { calls.push([fs, opts.root || opts.files[0].name, path]); },
+                unmount(path) { calls.push(['unmount', path]); }
+            }
+        };
+        runInNewContext(worker, context);
+        function init(file) {
+            dispatch({
+                data: { action: 'init', files: [file] },
+                ports: [{ postMessage(message) { calls.push([file.name, message]); } }]
+            });
+        }
+        function ready() {
+            const runtime = context.Module;
+            runtime.loadArchive = path => {
+                if (path === '/work/bad.zim') throw new Error('bad archive');
+                current = path;
+                calls.push(['load', path]);
+            };
+            runtime._closeWorkerArchive = () => {
+                calls.push(['close', current]);
+                current = null;
+            };
+            runtime.getArticleCount = () => current === '/work/one.zim' ? 1 : 2;
+            runtime.onRuntimeInitialized();
+        }
+        function count() {
+            let reply;
+            dispatch({
+                data: { action: 'getArticleCount' },
+                ports: [{ postMessage(value) { reply = value; } }]
+            });
+            return reply;
+        }
+        return { init, ready, count, calls, context };
+    }
+
+    it('uses one runtime and closes each archive before unmounting it', function() {
+        const { init, ready, calls, context } = createWorker();
+        init({ name: 'one.zim', path: '/data/one.zim', readMode: 'electron' });
+        const runtime = context.Module;
+        // Another file can arrive while the WASM module is still compiling.
+        init({ name: 'two.zimaa' });
+        assert.equal(context.Module, runtime);
+        ready();
+        init({ name: 'three.zim', path: '/other/three.zim', readMode: 'electron' });
+        assert.equal(context.Module, runtime);
+        assert.deepEqual(calls, [
+            ['mkdir', '/work'],
+            ['node', '/data/', '/work'],
+            ['load', '/work/one.zim'],
+            ['one.zim', 'runtime initialized'],
+            ['close', '/work/one.zim'],
+            ['unmount', '/work'],
+            ['worker', 'two.zimaa', '/work'],
+            ['load', '/work/two.zim'],
+            ['two.zimaa', 'runtime initialized'],
+            ['close', '/work/two.zim'],
+            ['unmount', '/work'],
+            ['node', '/other/', '/work'],
+            ['load', '/work/three.zim'],
+            ['three.zim', 'runtime initialized']
+        ]);
+    });
+
+    it('unmounts a failed replacement and never answers from the previous archive', function() {
+        const { init, ready, count, calls } = createWorker();
+        init({ name: 'one.zim' });
+        ready();
+        assert.equal(count(), 1);
+        assert.throws(() => init({ name: 'bad.zim' }), /bad archive/);
+        assert.deepEqual(calls.at(-1), ['unmount', '/work']);
+        assert.throws(count, /No archive loaded/);
+        init({ name: 'two.zim' });
+        assert.equal(count(), 2);
+    });
+
+    it('still opens the next queued archive if the first one fails', function() {
+        const { init, ready, count, calls } = createWorker();
+        init({ name: 'bad.zim' });
+        init({ name: 'two.zim' });
+        assert.throws(ready, /bad archive/);
+        assert.deepEqual(calls.at(-1), ['two.zim', 'runtime initialized']);
+        assert.equal(count(), 2);
     });
 });
